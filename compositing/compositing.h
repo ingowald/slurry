@@ -37,8 +37,10 @@ namespace slurry {
       FragmentT *resize(vec2i newSize);
       
       /*! run compositing, return final composited read buffer on rank 0,
-        and nullptr on all other ranks */
-      ResultT *run();
+        and nullptr on all other ranks. If `needsSorting` is false,
+        the gathered fragments do not get sorted by pixel ID and
+        depth before being handed to the user compositing kernel */
+      ResultT *run(bool needsSorting = true);
       
       struct {
         MPI_Comm comm;
@@ -192,7 +194,7 @@ namespace slurry {
     }
     
     template<typename FragmentT, typename ResultT>
-    ResultT *Context<FragmentT,ResultT>::run()
+    ResultT *Context<FragmentT,ResultT>::run(bool needsSorting)
     {
       // =============================================================================
       // gather all the fragments for my_begin..my_range, from every rank
@@ -224,18 +226,20 @@ namespace slurry {
 
       
       // =============================================================================
-      // sort these fragments by pixel ID and depth
+      // sort these fragments by pixel ID and depth (if requested)
       // =============================================================================
-      int numWorkItems = (my_end-my_begin)*mpi.size;
-      int bs = 1024;
-      int nb = divRoundUp(numWorkItems,bs);
-      uint64_t *sortKeys;
-      cudaMalloc((void**)&sortKeys,numWorkItems*sizeof(uint64_t));
-      g_generateKeys<<<nb,bs>>>(sortKeys,allFragments,my_end-my_begin,mpi.size);
-      cudaStreamSynchronize(0);
-      sortFragments(sortKeys,allFragments,numWorkItems);
-      cudaStreamSynchronize(0);
-      cudaFree(sortKeys);
+      if (needsSorting) {
+        int numWorkItems = (my_end-my_begin)*mpi.size;
+        int bs = 1024;
+        int nb = divRoundUp(numWorkItems,bs);
+        uint64_t *sortKeys;
+        cudaMalloc((void**)&sortKeys,numWorkItems*sizeof(uint64_t));
+        g_generateKeys<<<nb,bs>>>(sortKeys,allFragments,my_end-my_begin,mpi.size);
+        cudaStreamSynchronize(0);
+        sortFragments(sortKeys,allFragments,numWorkItems);
+        cudaStreamSynchronize(0);
+        cudaFree(sortKeys);
+      }
       // =============================================================================
       // let user composite these fragments, and turn then into results
       // =============================================================================

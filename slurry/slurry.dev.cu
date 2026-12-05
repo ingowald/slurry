@@ -1,0 +1,142 @@
+// Copyright 2026 Ingo Wald
+// SPDX-License-Identifier: Apache-2.0
+
+/*! owl device programs for slurry; gets compiled to PTX and embedded
+    into the slurry library (as `slurry_dev_ptx`, see CMakeLists.txt) */
+
+#include "slurry.dev.h"
+#include "owl/owl_device.h"
+
+DECLARE_OPTIX_LAUNCH_PARAMS(slurry::OptixGlobals);
+
+namespace slurry {
+
+  /*! component-wise 1/x that avoids divisions by (exactly) zero, so
+      axis-parallel rays still produce +/-inf in the slab test */
+  inline __device__ float rcp_safe(float f)
+  { return 1.f/((fabsf(f) < 1e-20f) ? copysignf(1e-20f,f) : f); }
+  inline __device__ vec3f rcp_safe(vec3f v)
+  { return vec3f(rcp_safe(v.x),rcp_safe(v.y),rcp_safe(v.z)); }
+
+  /*! intersects a ray with one brick (the brick's world-space box),
+      and integrates the gradient (along the ray) over the ray's
+      segment inside that brick into the ray's `BricksPRD::integral`;
+      never reports an intersection (see note at end) */
+  OPTIX_INTERSECT_PROGRAM(intersectBrick)()
+  {
+    const BricksGeom &geom = owl::getProgramData<BricksGeom>();
+    const int primID = optixGetPrimitiveIndex();
+    const Brick &brick = geom.d_bricks[primID];
+    const box3f box = getWorldBounds(brick);
+
+    const vec3f org = optixGetObjectRayOrigin();
+    const vec3f dir = optixGetObjectRayDirection();
+    float t0 = optixGetRayTmin();
+    float t1 = optixGetRayTmax();
+
+    // slab test
+    const vec3f rcp = rcp_safe(dir);
+    const vec3f t_lo = (box.lower - org) * rcp;
+    const vec3f t_hi = (box.upper - org) * rcp;
+    const vec3f t_near = min(t_lo,t_hi);
+    const vec3f t_far  = max(t_lo,t_hi);
+    t0 = max(t0,reduce_max(t_near));
+    t1 = min(t1,reduce_min(t_far));
+    if (t0 >= t1) return;
+
+    // step through the brick at (roughly) half a cell width; `t` is
+    // in units of the ray direction's length, so convert t1-t0 to a
+    // world-space distance first
+    const float cellWidth = getCellWidth(brick.level);
+    const float targetStepSize = .5f*cellWidth;
+    const float segmentLength = (t1-t0)*length(dir);
+    const int numSteps = max(1,int(ceilf(segmentLength/targetStepSize)));
+
+    // subdivide [t0,t1] into numSteps equal intervals, and take one
+    // (jittered) sample at a random t within each interval
+    BricksPRD &prd = owl::getPRD<BricksPRD>();
+    const float dt = (t1-t0)/numSteps;
+    // world-space length of one step, and unit-length ray direction
+    const float stepSize = dt*length(dir);
+    const vec3f rayDir = normalize(dir);
+    for (int step=0;step<numSteps;step++) {
+      const float t = t0 + (step + prd.rng())*dt;
+      const vec3f P = org + t*dir;
+
+      // gradient via central differences, at +/- one cell width
+      // around the sample position
+      const float h = cellWidth;
+      const vec3f gradient
+        = vec3f(geom.sampleBrick(brick,P+vec3f(h,0,0))
+                - geom.sampleBrick(brick,P-vec3f(h,0,0)),
+                geom.sampleBrick(brick,P+vec3f(0,h,0))
+                - geom.sampleBrick(brick,P-vec3f(0,h,0)),
+                geom.sampleBrick(brick,P+vec3f(0,0,h))
+                - geom.sampleBrick(brick,P-vec3f(0,0,h)))
+        * (1.f/(2.f*h));
+
+      // integrate the gradient's component along the ray
+      prd.integral += dot(gradient,rayDir)*stepSize;
+    }
+
+    // NOTE: we deliberately do *not* call optixReportIntersection()
+    // here. All the work (integrating along the ray's segment through
+    // this brick) happens right here, in the intersection program;
+    // reporting a hit would shorten the ray's tmax to t0, and since
+    // optix does not traverse bricks in front-to-back order, any brick
+    // that gets visited later and starts beyond t0 would then be
+    // culled, and never contribute to the integral. Not reporting
+    // anything keeps the ray at its full length, so every brick it
+    // overlaps gets visited (and since we only get non-overlapping
+    // leaf bricks, each part of the ray gets integrated by only one
+    // brick).
+  }
+
+  /*! closest-hit program for the surface geometry's triangles: just
+      records the distance to the hit */
+  OPTIX_CLOSEST_HIT_PROGRAM(surfaceGeomCH)()
+  {
+    SurfacePRD &prd = owl::getPRD<SurfacePRD>();
+    prd.t_hit = optixGetRayTmax();
+  }
+
+  /*! slurry's (single) raygen program, one thread per pixel: traces
+      one (orthographic) ray per pixel into the surface geometry
+      (`optixLaunchParams.surfaceWorld`), to find the distance to the
+      closest surface (or infinity, if none); then traces the same ray
+      through the bricks (`optixLaunchParams.bricksWorld`), up to that
+      distance, and writes the resulting integral to
+      `optixLaunchParams.d_fragments` */
+  OPTIX_RAYGEN_PROGRAM(slurryRG)()
+  {
+    const OptixGlobals &globals = optixLaunchParams;
+    const Camera &camera = globals.camera;
+    const vec2i pixelID = vec2i(optixGetLaunchIndex());
+    const vec2i launchDims = vec2i(optixGetLaunchDimensions());
+
+    const vec3f org
+      = camera.org_00
+      + ((pixelID.x+.5f)/launchDims.x)*camera.org_du
+      + ((pixelID.y+.5f)/launchDims.y)*camera.org_dv;
+
+    // -------------------------------------------------------
+    // step 1: find the closest surface hit (if any)
+    // -------------------------------------------------------
+    owl::Ray surfaceRay(org,camera.dir,0.f,INFINITY);
+    SurfacePRD surfacePRD;
+    owl::traceRay(globals.surfaceWorld,surfaceRay,surfacePRD);
+
+    // -------------------------------------------------------
+    // step 2: trace the same ray, but shortened to the closest
+    // surface hit (if any), through the bricks
+    // -------------------------------------------------------
+    surfaceRay.tmax = surfacePRD.t_hit;
+    const int pixelIdx = pixelID.x+pixelID.y*launchDims.x;
+    BricksPRD bricksPRD;
+    bricksPRD.rng.init(pixelIdx);
+    owl::traceRay(globals.bricksWorld,surfaceRay,bricksPRD);
+
+    globals.d_fragments[pixelIdx] = bricksPRD.integral;
+  }
+
+}

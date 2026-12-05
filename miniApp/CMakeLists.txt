@@ -1,22 +1,8 @@
 # Copyright 2025 Ingo Wald
 # SPDX-License-Identifier: Apache-2.0
 
-# all optix device functions have to be in a separate .cu file that
-# will then get compiled to PTX and loaded into optix in precompiled
-# PTX form at runtime. use this helper macro to compile this device
-# code into PTX, and embed it into a binary array in a helper libray
-# that we can then link to our final app (so app has this PTX code in
-# binary form without having to explicitly load it from a text file at
-# runtime).
-#
-embed_ptx(
-  OUTPUT_TARGET      embedded_devCode
-  PTX_LINK_LIBRARIES faceIteration slurry_static owl::owl_static
-  SOURCES            devCode.cu
-)
-
-# host- and pure CUDA (i.e., non-optix device programs) side of our
-# miniapp
+# the miniapp: loads a chombo AMR file across MPI ranks, and writes
+# each rank's leaf boxes to an OBJ file
 add_executable(miniApp
   miniApp.h
   miniApp.cpp
@@ -30,14 +16,9 @@ target_include_directories(miniApp PRIVATE ${HDF5_INCLUDE_DIRS})
 target_compile_definitions(miniApp PRIVATE ${HDF5_DEFINITIONS})
 target_link_libraries(miniApp PRIVATE ${HDF5_C_LIBRARIES})
 
-# linking the mini-app with our helper tool for face iteration
-# (`faceIteration`, from <root>/faceIteration/`), for the GPU side MPI
-# compositing (`<root>/compositing/`), and our embedded optix device
-# code (`embedded_devCode`)
+# linking the mini-app with the slurry library (`<root>/slurry/`)
 target_link_libraries(miniApp PUBLIC
-  faceIteration
   slurry_static
-  embedded_devCode
   stb
   )
 

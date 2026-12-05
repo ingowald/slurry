@@ -36,10 +36,26 @@ set(CMAKE_CUDA_SEPARABLE_COMPILATION ON)
 
 set(CMAKE_CUDA_ARCHITECTURES native)
 
+# ------------------------------------------------------------------
+# install setup: standard GNU install dirs
+# ------------------------------------------------------------------
+include(GNUInstallDirs)
+
 add_subdirectory(submodules/owl EXCLUDE_FROM_ALL)
+# slurry links owl statically (owl_static). owl has no install rules
+# when used as a subproject, so install the static owl lib (needed by
+# anybody linking against the installed static slurry libs) and the
+# owl headers that slurry's public headers depend on
+install(TARGETS owl_static
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+install(DIRECTORY submodules/owl/include/owl
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
 add_library(stb INTERFACE)
 target_include_directories(stb INTERFACE ${CMAKE_CURRENT_LIST_DIR}/submodules)
 
+add_subdirectory(slurry)
 add_subdirectory(faceIteration)
 add_subdirectory(compositing)
 

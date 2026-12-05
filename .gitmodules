@@ -1,6 +1,7 @@
 [submodule "submodules/owl"]
 	path = submodules/owl
-	url = https://github.com/owl-project/owl
+	url = https://github.com/nvidia/owl
+	branch = main
 [submodule "submodules/stb"]
 	path = submodules/stb
 	url = https://github.com/nothings/stb

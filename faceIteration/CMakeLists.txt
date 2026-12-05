@@ -7,9 +7,18 @@ set(SOURCE_FILES
 )
 
 add_library(faceIteration STATIC ${SOURCE_FILES})
-target_link_libraries(faceIteration owl::owl)
+target_link_libraries(faceIteration owl::owl_static)
 target_include_directories(faceIteration INTERFACE
-  ${CMAKE_CURRENT_LIST_DIR}
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/slurry>
+)
+
+install(TARGETS faceIteration
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+install(FILES faceIteration.h
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/slurry
 )
 
 

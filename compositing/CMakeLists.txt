@@ -9,9 +9,18 @@ set(SOURCE_FILES
 )
 
 add_library(compositing STATIC ${SOURCE_FILES})
-target_link_libraries(compositing owl::owl MPI::MPI_CXX)
+target_link_libraries(compositing owl::owl_static MPI::MPI_CXX)
 target_include_directories(compositing INTERFACE
-  ${CMAKE_CURRENT_LIST_DIR}
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/slurry>
+)
+
+install(TARGETS compositing
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+install(FILES compositing.h
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/slurry
 )
 
 

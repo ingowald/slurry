@@ -11,7 +11,7 @@
 #
 embed_ptx(
   OUTPUT_TARGET      embedded_devCode
-  PTX_LINK_LIBRARIES faceIteration owl::owl
+  PTX_LINK_LIBRARIES faceIteration slurry_static owl::owl_static
   SOURCES            devCode.cu
 )
 
@@ -19,8 +19,16 @@ embed_ptx(
 # miniapp
 add_executable(miniApp
   miniApp.h
-  miniApp.cu
+  miniApp.cpp
+  ChomboLoader.h
+  ChomboLoader.cpp
 )
+
+# for reading chombo AMR (hdf5) files
+find_package(HDF5 REQUIRED COMPONENTS C)
+target_include_directories(miniApp PRIVATE ${HDF5_INCLUDE_DIRS})
+target_compile_definitions(miniApp PRIVATE ${HDF5_DEFINITIONS})
+target_link_libraries(miniApp PRIVATE ${HDF5_C_LIBRARIES})
 
 # linking the mini-app with our helper tool for face iteration
 # (`faceIteration`, from <root>/faceIteration/`), for the GPU side MPI
@@ -28,8 +36,11 @@ add_executable(miniApp
 # code (`embedded_devCode`)
 target_link_libraries(miniApp PUBLIC
   faceIteration
-  compositing
+  slurry_static
   embedded_devCode
   stb
   )
- 
+
+install(TARGETS miniApp
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)

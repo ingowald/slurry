@@ -54,11 +54,11 @@ anything in either `compositing/` or `faceIteration/`, but feel free
 to base your code off the miniApp, and ...
 
 - e.g., change the `Fragment` and/or `FinalCompositingResult` type(s)
-  in `miniApp/miniApp.h` to whatever you want to composite from and/or into.
+  in `slurry/include/slurry.h` to whatever you want to composite from and/or into.
   Be aware that your Fragment type has to be derived from `slurry::
   
 - change the `g_localCompositing()` (CUDA-)kernel in
-  `miniApp/miniApp.cu` to change how fragments are composited. For N
+  `slurry/slurry.cu` to change how fragments are composited. For N
   ranks, you can expect this kernel to be called with N depth-sorted
   fragments per launch index, do with those as you wish, as long as
   you produce whatever `FinalCompositingResult` type you have defined.

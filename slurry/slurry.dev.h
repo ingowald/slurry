@@ -56,6 +56,9 @@ namespace slurry {
     OptixTraversableHandle surfaceWorld;
     /*! the bricks' top-level instance group */
     OptixTraversableHandle bricksWorld;
+    /*! world-space bounding box of all ranks' bricks (empty if no
+        bricks have been set) */
+    box3f worldBounds;
     /*! one float per pixel (launch index), in device memory, `x +
         y*launchDims.x`; `slurryRG` writes each pixel's
         `BricksPRD::integral` into this */

@@ -275,6 +275,9 @@ namespace slurry {
         `bricksGroup`; this is what to trace rays into (or null if no
         bricks have been set yet) */
     OWLGroup bricksWorld = 0;
+    /*! world-space bounding box of *all* ranks' bricks; computed
+        (collectively) in `setBricks()`; empty if none */
+    box3f worldBounds;
     /*! owl group (and accel struct) over this rank's surface geometry
         (or null if no surface has been set yet) */
     OWLGroup surfaceGeomGroup = 0;
@@ -325,6 +328,8 @@ namespace slurry {
       { "camera.dir",    OWL_FLOAT3,      OWL_OFFSETOF(OptixGlobals,camera.dir) },
       { "surfaceWorld",  OWL_GROUP,       OWL_OFFSETOF(OptixGlobals,surfaceWorld) },
       { "bricksWorld",   OWL_GROUP,       OWL_OFFSETOF(OptixGlobals,bricksWorld) },
+      { "worldBounds.lower", OWL_FLOAT3,  OWL_OFFSETOF(OptixGlobals,worldBounds.lower) },
+      { "worldBounds.upper", OWL_FLOAT3,  OWL_OFFSETOF(OptixGlobals,worldBounds.upper) },
       { "d_fragments",   OWL_RAW_POINTER, OWL_OFFSETOF(OptixGlobals,d_fragments) },
       { nullptr }
     };
@@ -410,6 +415,15 @@ namespace slurry {
   {
     releaseBricks();
     dirty = true;
+
+    // compute the bounds of all ranks' bricks (do this before the
+    // early-out below, as this is collective across all ranks)
+    box3f localBounds;
+    for (int i=0;i<numBricks;i++)
+      localBounds.extend(getWorldBounds(h_bricks[i]));
+    MPI_Allreduce(&localBounds.lower,&worldBounds.lower,3,MPI_FLOAT,MPI_MIN,mpi.comm);
+    MPI_Allreduce(&localBounds.upper,&worldBounds.upper,3,MPI_FLOAT,MPI_MAX,mpi.comm);
+
     // no bricks just means "no bricks" (on this rank)
     if (numBricks <= 0)
       return;
@@ -460,6 +474,8 @@ namespace slurry {
     owlParamsSetGroup(launchParams,"surfaceWorld",surfaceWorld);
     owlParamsSetGroup(launchParams,"bricksWorld",bricksWorld);
     owlParamsSetPointer(launchParams,"d_fragments",d_fragments);
+    owlParamsSet3f(launchParams,"worldBounds.lower",(const owl3f&)worldBounds.lower);
+    owlParamsSet3f(launchParams,"worldBounds.upper",(const owl3f&)worldBounds.upper);
   }
 
   void Context::render(FrameBuffer fb,

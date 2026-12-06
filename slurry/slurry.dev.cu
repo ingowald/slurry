@@ -135,6 +135,13 @@ namespace slurry {
     // different (random) position within the pixel, and different
     // (jittered) step positions through the bricks
     const int NUM_SAMPLES = 128;
+
+    // world bounds, shrunk by one level-0 cell width on each side;
+    // rays only get traced over their overlap with this box (so they
+    // never start or end right on the data's boundary)
+    const float shrink = getCellWidth(0);
+    const box3f clipBox(globals.worldBounds.lower + vec3f(shrink),
+                        globals.worldBounds.upper - vec3f(shrink));
     TinyMT32 rng(pixelIdx);
     float fragment = 0.f;
     for (int sampleID=0;sampleID<NUM_SAMPLES;sampleID++) {
@@ -147,9 +154,21 @@ namespace slurry {
         + ((pixelID.y+sy)/launchDims.y)*camera.org_dv;
 
       // -------------------------------------------------------
+      // step 0: clip the ray to the (shrunk) world bounds; rays that
+      // don't overlap it don't contribute anything
+      // -------------------------------------------------------
+      const vec3f rcp = rcp_safe(camera.dir);
+      const vec3f t_lo = (clipBox.lower - org) * rcp;
+      const vec3f t_hi = (clipBox.upper - org) * rcp;
+      const float t0 = max(0.f,reduce_max(min(t_lo,t_hi)));
+      const float t1 = reduce_min(max(t_lo,t_hi));
+      if (t0 >= t1)
+        continue;
+
+      // -------------------------------------------------------
       // step 1: find the closest surface hit (if any)
       // -------------------------------------------------------
-      owl::Ray surfaceRay(org,camera.dir,0.f,INFINITY);
+      owl::Ray surfaceRay(org,camera.dir,t0,t1);
       SurfacePRD surfacePRD;
       owl::traceRay(globals.surfaceWorld,surfaceRay,surfacePRD);
 
@@ -157,7 +176,7 @@ namespace slurry {
       // step 2: trace the same ray, but shortened to the closest
       // surface hit (if any), through the bricks
       // -------------------------------------------------------
-      surfaceRay.tmax = surfacePRD.t_hit;
+      surfaceRay.tmax = min(t1,surfacePRD.t_hit);
       BricksPRD bricksPRD;
       bricksPRD.rng = rng;
       owl::traceRay(globals.bricksWorld,surfaceRay,bricksPRD);

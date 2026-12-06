@@ -8,10 +8,22 @@
 #include <vector>
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>
+#include <stdexcept>
+#include <type_traits>
 
 namespace slurry {
   namespace compositing {
     using namespace owl::common;
+
+    /*! whether a fragment type has a `depth` member (which is needed
+        to sort fragments by depth; fragment types without one can
+        only be composited with `needsSorting=false`) */
+    template<typename FragmentT, typename = void>
+    struct fragmentHasDepth : std::false_type {};
+    template<typename FragmentT>
+    struct fragmentHasDepth<FragmentT,
+                            std::void_t<decltype(std::declval<FragmentT>().depth)>>
+      : std::true_type {};
 
     template<typename FragmentT, typename ResultT>
     struct Context {
@@ -33,13 +45,19 @@ namespace slurry {
               );
       ~Context();
       
-      /*! resize context, return this rank's local write buffer */
+      /*! resize context, return this rank's local write buffer; does
+          nothing (other than returning that buffer) if the context
+          already has that size */
       FragmentT *resize(vec2i newSize);
       
       /*! run compositing, return final composited read buffer on rank 0,
         and nullptr on all other ranks. If `needsSorting` is false,
         the gathered fragments do not get sorted by pixel ID and
-        depth before being handed to the user compositing kernel */
+        depth before being handed to the user compositing kernel; they
+        then come in rank-major order, i.e., fragment `r*numPixels+p`
+        (with numPixels the number of pixels on this rank) is rank
+        `r`'s fragment for pixel `p`. Fragment types without a `depth`
+        member can only be used with `needsSorting=false` */
       ResultT *run(bool needsSorting = true);
       
       struct {
@@ -105,6 +123,10 @@ namespace slurry {
     template<typename FragmentT, typename ResultT>
     FragmentT *Context<FragmentT,ResultT>::resize(vec2i newSize)
     {
+      // nothing to do if we already have that size
+      if (newSize == fbSize)
+        return myFragments;
+
       this->fbSize = newSize;
       numPixelsInFrame = fbSize.x*fbSize.y;
       this->my_begin = numPixelsInFrame * (mpi.rank+0) / mpi.size;
@@ -229,16 +251,22 @@ namespace slurry {
       // sort these fragments by pixel ID and depth (if requested)
       // =============================================================================
       if (needsSorting) {
-        int numWorkItems = (my_end-my_begin)*mpi.size;
-        int bs = 1024;
-        int nb = divRoundUp(numWorkItems,bs);
-        uint64_t *sortKeys;
-        cudaMalloc((void**)&sortKeys,numWorkItems*sizeof(uint64_t));
-        g_generateKeys<<<nb,bs>>>(sortKeys,allFragments,my_end-my_begin,mpi.size);
-        cudaStreamSynchronize(0);
-        sortFragments(sortKeys,allFragments,numWorkItems);
-        cudaStreamSynchronize(0);
-        cudaFree(sortKeys);
+        if constexpr (!fragmentHasDepth<FragmentT>::value) {
+          throw std::runtime_error
+            ("compositing::Context::run(): this fragment type has no 'depth' "
+             "member, so fragments can't be sorted; use needsSorting=false");
+        } else {
+          int numWorkItems = (my_end-my_begin)*mpi.size;
+          int bs = 1024;
+          int nb = divRoundUp(numWorkItems,bs);
+          uint64_t *sortKeys;
+          cudaMalloc((void**)&sortKeys,numWorkItems*sizeof(uint64_t));
+          g_generateKeys<<<nb,bs>>>(sortKeys,allFragments,my_end-my_begin,mpi.size);
+          cudaStreamSynchronize(0);
+          sortFragments(sortKeys,allFragments,numWorkItems);
+          cudaStreamSynchronize(0);
+          cudaFree(sortKeys);
+        }
       }
       // =============================================================================
       // let user composite these fragments, and turn then into results

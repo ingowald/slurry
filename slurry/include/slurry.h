@@ -47,6 +47,12 @@ namespace slurry {
   struct OrthoCamera {
     vec3f targetPositionWeAreLookingAt;
     vec3f normalizedViewDirection;
+    /*! which world-space direction is "up" in the image (i.e., along
+        the frame buffer's y axis); does not have to be normalized, or
+        orthogonal to the view direction (only its component
+        orthogonal to the view direction gets used), but must not be
+        parallel to the view direction */
+    vec3f up;
     float worldSpaceHeightOfImagePlane;
     float distanceOfImagePlaneToTargetPosition;    
   };
@@ -80,11 +86,14 @@ extern "C" {
   
   /*! sets the bricks (i.e., the volume data) to be rendered. all
       scalars across all bricks are supposed to be in host mem, stored
-      contiguously in h_scalars[] array, with bricks specifying offsets
-      into that array. all ranks have to call this collectively */
+      contiguously in h_scalars[] array (of numScalars floats), with
+      bricks specifying offsets into that array. Each rank passes its
+      own (non-overlapping, leaf) bricks; all ranks have to call this
+      collectively. The data gets copied, so the app can release it
+      after this returns */
   void slrSetBricks(Slurry slr,
                     int numBricks, slurry::Brick *h_bricks,
-                    size_t scalars, float *h_scalars);
+                    size_t numScalars, float *h_scalars);
 
   /*! sets the surface geometry to be rendered, replacing any
       previously set one; the surface's arrays get copied, so the app

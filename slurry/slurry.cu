@@ -133,6 +133,44 @@ namespace slurry {
 
 namespace slurry {
 
+  /*! the compositor slurry::Context uses: one float fragment per pixel
+      per rank, composited into one float per pixel */
+  typedef compositing::Context<float,float> FloatCompositor;
+
+  /*! cuda kernel for `addFragmentsCompositingKernel()` */
+  __global__
+  void g_addFragments(float *results,
+                      const float *fragments,
+                      int numPixelsOnThisRank,
+                      int numRanks)
+  {
+    int tid = threadIdx.x+blockIdx.x*blockDim.x;
+    if (tid >= numPixelsOnThisRank) return;
+
+    // fragments are NOT sorted (we run the compositor with
+    // needsSorting=false, as float fragments have no depth), so
+    // they're in rank-major order: rank r's fragment for pixel tid is
+    // at r*numPixelsOnThisRank+tid
+    float sum = 0.f;
+    for (int r=0;r<numRanks;r++)
+      sum += fragments[r*numPixelsOnThisRank+tid];
+    results[tid] = sum;
+  }
+
+  /*! local compositing "kernel" for the slurry::Context's compositor:
+      simply adds up all ranks' fragments for each pixel (order doesn't
+      matter for a sum, so no sorting needed) */
+  void addFragmentsCompositingKernel(float *results,
+                                     const float *fragments,
+                                     int numPixelsOnThisRank,
+                                     int numRanks)
+  {
+    int bs = 128;
+    int nb = divRoundUp(numPixelsOnThisRank,bs);
+    if (nb > 0)
+      g_addFragments<<<nb,bs>>>(results,fragments,numPixelsOnThisRank,numRanks);
+  }
+
   /*! the actual state behind the C-API's opaque `Slurry` handle */
   struct Context {
     /*! creates a new context; communicates over a dup of `comm`. Has
@@ -152,6 +190,16 @@ namespace slurry {
     /*! releases all owl objects of the current surface geometry (if
         any) */
     void releaseSurfaceGeometry();
+
+    /*! uploads (a copy of) the given bricks and their scalars to the
+        gpu, and builds a two-level owl scene over them (one user geom
+        with one prim per brick -> `bricksGroup` -> one instance in
+        `bricksWorld`); replaces any previously set bricks */
+    void setBricks(int numBricks, const Brick *h_bricks,
+                   size_t numScalars, const float *h_scalars);
+
+    /*! releases all owl objects of the current bricks (if any) */
+    void releaseBricks();
 
     /*! schlieren-render the currently set scene, with the specified
         view config, into the specified frame buffer */
@@ -177,6 +225,41 @@ namespace slurry {
         once, lives as long as the owl context */
     OWLGeomType surfaceGeomType = 0;
 
+    /*! composites all ranks' per-pixel fragments (by adding them up,
+        see `addFragmentsCompositingKernel()`); communicates over our
+        own `mpi.comm` */
+    FloatCompositor *compositor = nullptr;
+
+    /*! set whenever the scene (bricks or surface geometry) changed;
+        the next `render()` then rebuilds the pipeline and SBT before
+        launching (and clears it again) */
+    bool dirty = true;
+
+    /*! the (single) raygen program, `slurryRG` */
+    OWLRayGen rayGen = 0;
+    /*! the launch params (`OptixGlobals` on the device) */
+    OWLParams launchParams = 0;
+
+    /*! fills in the launch params (camera, worlds, fragments buffer)
+        for rendering the current scene with the given camera into a
+        frame buffer of the given size; `d_fragments` is the
+        (device-side) buffer of one float per pixel that `slurryRG`
+        writes into */
+    void setLaunchParams(vec2i numPixels, const OrthoCamera &camera,
+                         float *d_fragments);
+
+    /*! owl geom type for the bricks (user geometry, one prim per
+        brick); created once, lives as long as the owl context */
+    OWLGeomType bricksGeomType = 0;
+
+    /*! device copies of the current bricks and their scalars, and
+        the owl user geom over them (all null if none have been set) */
+    struct {
+      OWLBuffer bricks  = nullptr;
+      OWLBuffer scalars = nullptr;
+      OWLGeom   geom    = nullptr;
+    } bricks;
+
     /*! device copies of the current surface geometry, and the owl
         triangles geom over them (all null if none has been set) */
     struct {
@@ -188,6 +271,10 @@ namespace slurry {
     /*! owl group (and accel struct) over this rank's bricks (or null
         if no bricks have been set yet) */
     OWLGroup bricksGroup = 0;
+    /*! top-level owl instance group over (one instance of)
+        `bricksGroup`; this is what to trace rays into (or null if no
+        bricks have been set yet) */
+    OWLGroup bricksWorld = 0;
     /*! owl group (and accel struct) over this rank's surface geometry
         (or null if no surface has been set yet) */
     OWLGroup surfaceGeomGroup = 0;
@@ -203,6 +290,8 @@ namespace slurry {
     MPI_Comm_rank(mpi.comm,&mpi.rank);
     MPI_Comm_size(mpi.comm,&mpi.size);
 
+    compositor = new FloatCompositor(mpi.comm,addFragmentsCompositingKernel);
+
     int gpuID = 0;
     cudaGetDevice(&gpuID);
     owl = owlContextCreate(&gpuID,1);
@@ -216,17 +305,52 @@ namespace slurry {
     surfaceGeomType = owlGeomTypeCreate(owl,OWL_TRIANGLES,sizeof(SurfaceGeom),
                                         surfaceVars,-1);
     owlGeomTypeSetClosestHit(surfaceGeomType,0,module,"surfaceGeomCH");
+
+    OWLVarDecl bricksVars[] = {
+      { "d_bricks",  OWL_BUFPTR, OWL_OFFSETOF(BricksGeom,d_bricks) },
+      { "d_scalars", OWL_BUFPTR, OWL_OFFSETOF(BricksGeom,d_scalars) },
+      { nullptr }
+    };
+    bricksGeomType = owlGeomTypeCreate(owl,OWL_GEOMETRY_USER,sizeof(BricksGeom),
+                                       bricksVars,-1);
+    owlGeomTypeSetBoundsProg(bricksGeomType,module,"brickBounds");
+    owlGeomTypeSetIntersectProg(bricksGeomType,0,module,"intersectBrick");
+
+    rayGen = owlRayGenCreate(owl,module,"slurryRG",0,nullptr,0);
+
+    OWLVarDecl launchParamsVars[] = {
+      { "camera.org_00", OWL_FLOAT3,      OWL_OFFSETOF(OptixGlobals,camera.org_00) },
+      { "camera.org_du", OWL_FLOAT3,      OWL_OFFSETOF(OptixGlobals,camera.org_du) },
+      { "camera.org_dv", OWL_FLOAT3,      OWL_OFFSETOF(OptixGlobals,camera.org_dv) },
+      { "camera.dir",    OWL_FLOAT3,      OWL_OFFSETOF(OptixGlobals,camera.dir) },
+      { "surfaceWorld",  OWL_GROUP,       OWL_OFFSETOF(OptixGlobals,surfaceWorld) },
+      { "bricksWorld",   OWL_GROUP,       OWL_OFFSETOF(OptixGlobals,bricksWorld) },
+      { "d_fragments",   OWL_RAW_POINTER, OWL_OFFSETOF(OptixGlobals,d_fragments) },
+      { nullptr }
+    };
+    launchParams = owlParamsCreate(owl,sizeof(OptixGlobals),launchParamsVars,-1);
+
+    // compile all programs (the bounds program has to be built before
+    // we can build any accel struct over the bricks), then link them
+    // into the optix pipeline
+    owlBuildPrograms(owl);
+    owlBuildPipeline(owl);
   }
 
   Context::~Context()
   {
-    if (bricksGroup)
-      owlGroupRelease(bricksGroup);
+    releaseBricks();
     releaseSurfaceGeometry();
+    if (launchParams)
+      owlParamsRelease(launchParams);
+    if (rayGen)
+      owlRayGenRelease(rayGen);
     if (module)
       owlModuleRelease(module);
     if (owl)
       owlContextDestroy(owl);
+    // (compositor uses mpi.comm, so release it before freeing that)
+    delete compositor;
     if (mpi.comm != MPI_COMM_NULL)
       MPI_Comm_free(&mpi.comm);
   }
@@ -243,6 +367,7 @@ namespace slurry {
   void Context::setSurfaceGeometry(const SurfaceGeometry &newSurface)
   {
     releaseSurfaceGeometry();
+    dirty = true;
     // an empty surface just means "no surface"
     if (newSurface.numVertices <= 0 || newSurface.numIndices <= 0)
       return;
@@ -271,11 +396,102 @@ namespace slurry {
     owlGroupBuildAccel(surfaceWorld);
   }
 
+  void Context::releaseBricks()
+  {
+    if (bricksWorld)    { owlGroupRelease(bricksWorld);     bricksWorld = 0; }
+    if (bricksGroup)    { owlGroupRelease(bricksGroup);     bricksGroup = 0; }
+    if (bricks.geom)    { owlGeomRelease(bricks.geom);      bricks.geom = nullptr; }
+    if (bricks.bricks)  { owlBufferRelease(bricks.bricks);  bricks.bricks = nullptr; }
+    if (bricks.scalars) { owlBufferRelease(bricks.scalars); bricks.scalars = nullptr; }
+  }
+
+  void Context::setBricks(int numBricks, const Brick *h_bricks,
+                          size_t numScalars, const float *h_scalars)
+  {
+    releaseBricks();
+    dirty = true;
+    // no bricks just means "no bricks" (on this rank)
+    if (numBricks <= 0)
+      return;
+
+    bricks.bricks
+      = owlDeviceBufferCreate(owl,OWL_USER_TYPE(Brick),numBricks,h_bricks);
+    bricks.scalars
+      = owlDeviceBufferCreate(owl,OWL_FLOAT,numScalars,h_scalars);
+
+    // bottom level: one user geom, with one prim per brick
+    bricks.geom = owlGeomCreate(owl,bricksGeomType);
+    owlGeomSetPrimCount(bricks.geom,numBricks);
+    owlGeomSetBuffer(bricks.geom,"d_bricks",bricks.bricks);
+    owlGeomSetBuffer(bricks.geom,"d_scalars",bricks.scalars);
+    bricksGroup = owlUserGeomGroupCreate(owl,1,&bricks.geom);
+    owlGroupBuildAccel(bricksGroup);
+
+    // top level: a single (identity-transform) instance of that group
+    bricksWorld = owlInstanceGroupCreate(owl,1,&bricksGroup);
+    owlGroupBuildAccel(bricksWorld);
+  }
+
+  void Context::setLaunchParams(vec2i numPixels, const OrthoCamera &camera,
+                                float *d_fragments)
+  {
+    // compute the image plane of the orthographic camera: centered at
+    // `distanceOfImagePlaneToTargetPosition` in front of the target
+    // (i.e., towards where the rays come from), with the given
+    // height, and width given by the frame buffer's aspect ratio.
+    // The image's y axis is the camera's up vector, made orthogonal to
+    // the view direction.
+    const vec3f dir = normalize(camera.normalizedViewDirection);
+    const vec3f center
+      = camera.targetPositionWeAreLookingAt
+      - camera.distanceOfImagePlaneToTargetPosition*dir;
+    const vec3f right = normalize(cross(dir,camera.up));
+    const vec3f up    = cross(right,dir);
+    const float height = camera.worldSpaceHeightOfImagePlane;
+    const float width  = height * numPixels.x / float(max(1,numPixels.y));
+    const vec3f org_du = width*right;
+    const vec3f org_dv = height*up;
+    const vec3f org_00 = center - .5f*org_du - .5f*org_dv;
+
+    owlParamsSet3f(launchParams,"camera.org_00",(const owl3f&)org_00);
+    owlParamsSet3f(launchParams,"camera.org_du",(const owl3f&)org_du);
+    owlParamsSet3f(launchParams,"camera.org_dv",(const owl3f&)org_dv);
+    owlParamsSet3f(launchParams,"camera.dir",   (const owl3f&)dir);
+    owlParamsSetGroup(launchParams,"surfaceWorld",surfaceWorld);
+    owlParamsSetGroup(launchParams,"bricksWorld",bricksWorld);
+    owlParamsSetPointer(launchParams,"d_fragments",d_fragments);
+  }
+
   void Context::render(FrameBuffer fb,
                        vec3f knifeEdgeVector,
                        OrthoCamera camera)
   {
-    // TODO: actual rendering
+    // this rank's (device-side) per-pixel fragments, which slurryRG
+    // writes into, and the compositor then composites across ranks
+    float *d_fragments = compositor->resize(fb.numPixels);
+
+    if (dirty) {
+      owlBuildPipeline(owl);
+      owlBuildSBT(owl);
+      dirty = false;
+    }
+    setLaunchParams(fb.numPixels,camera,d_fragments);
+
+    // trace one ray per pixel (synchronous: returns once all of
+    // slurryRG's fragments have been written)
+    if (fb.numPixels.x > 0 && fb.numPixels.y > 0)
+      owlLaunch2D(rayGen,fb.numPixels.x,fb.numPixels.y,launchParams);
+
+    // add up all ranks' fragments (no sorting needed for a sum, and
+    // float fragments couldn't be sorted anyway); result is only
+    // valid on rank 0 (null on all others)
+    const float *d_result = compositor->run(/*needsSorting*/false);
+
+    // copy the final pixels into the app's (host) frame buffer
+    if (mpi.rank == 0 && fb.pixelValue && d_result)
+      cudaMemcpy(fb.pixelValue,d_result,
+                 size_t(fb.numPixels.x)*fb.numPixels.y*sizeof(float),
+                 cudaMemcpyDeviceToHost);
   }
 
 }
@@ -290,6 +506,14 @@ extern "C"
 void slrShutdown(Slurry slr)
 {
   delete slr;
+}
+
+extern "C"
+void slrSetBricks(Slurry slr,
+                  int numBricks, slurry::Brick *h_bricks,
+                  size_t numScalars, float *h_scalars)
+{
+  slr->setBricks(numBricks,h_bricks,numScalars,h_scalars);
 }
 
 extern "C"

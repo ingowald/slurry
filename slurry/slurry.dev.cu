@@ -18,6 +18,16 @@ namespace slurry {
   inline __device__ vec3f rcp_safe(vec3f v)
   { return vec3f(rcp_safe(v.x),rcp_safe(v.y),rcp_safe(v.z)); }
 
+  /*! bounds program for the bricks' user geometry: one box per
+      brick, covering its (non-ghost) cells */
+  OPTIX_BOUNDS_PROGRAM(brickBounds)(const void *geomData,
+                                    box3f &primBounds,
+                                    const int primID)
+  {
+    const BricksGeom &geom = *(const BricksGeom *)geomData;
+    primBounds = getWorldBounds(geom.d_bricks[primID]);
+  }
+
   /*! intersects a ray with one brick (the brick's world-space box),
       and integrates the gradient (along the ray) over the ray's
       segment inside that brick into the ray's `BricksPRD::integral`;
@@ -44,11 +54,11 @@ namespace slurry {
     t1 = min(t1,reduce_min(t_far));
     if (t0 >= t1) return;
 
-    // step through the brick at (roughly) half a cell width; `t` is
+    // step through the brick at (roughly) 1/32nd of a cell width; `t` is
     // in units of the ray direction's length, so convert t1-t0 to a
     // world-space distance first
     const float cellWidth = getCellWidth(brick.level);
-    const float targetStepSize = .5f*cellWidth;
+    const float targetStepSize = cellWidth/32.f;
     const float segmentLength = (t1-t0)*length(dir);
     const int numSteps = max(1,int(ceilf(segmentLength/targetStepSize)));
 
@@ -63,9 +73,10 @@ namespace slurry {
       const float t = t0 + (step + prd.rng())*dt;
       const vec3f P = org + t*dir;
 
-      // gradient via central differences, at +/- one cell width
-      // around the sample position
-      const float h = cellWidth;
+      // gradient via central differences, at +/- half a cell width
+      // around the sample position (i.e., spanning one full cell
+      // width)
+      const float h = .5f*cellWidth;
       const vec3f gradient
         = vec3f(geom.sampleBrick(brick,P+vec3f(h,0,0))
                 - geom.sampleBrick(brick,P-vec3f(h,0,0)),
@@ -114,29 +125,48 @@ namespace slurry {
     const vec2i pixelID = vec2i(optixGetLaunchIndex());
     const vec2i launchDims = vec2i(optixGetLaunchDimensions());
 
-    const vec3f org
-      = camera.org_00
-      + ((pixelID.x+.5f)/launchDims.x)*camera.org_du
-      + ((pixelID.y+.5f)/launchDims.y)*camera.org_dv;
-
-    // -------------------------------------------------------
-    // step 1: find the closest surface hit (if any)
-    // -------------------------------------------------------
-    owl::Ray surfaceRay(org,camera.dir,0.f,INFINITY);
-    SurfacePRD surfacePRD;
-    owl::traceRay(globals.surfaceWorld,surfaceRay,surfacePRD);
-
-    // -------------------------------------------------------
-    // step 2: trace the same ray, but shortened to the closest
-    // surface hit (if any), through the bricks
-    // -------------------------------------------------------
-    surfaceRay.tmax = surfacePRD.t_hit;
     const int pixelIdx = pixelID.x+pixelID.y*launchDims.x;
-    BricksPRD bricksPRD;
-    bricksPRD.rng.init(pixelIdx);
-    owl::traceRay(globals.bricksWorld,surfaceRay,bricksPRD);
 
-    globals.d_fragments[pixelIdx] = bricksPRD.integral;
+    // generate and trace NUM_SAMPLES rays for this pixel, adding each
+    // sample's integral to the same fragment, and averaging at the end
+    // (so fragment values don't depend on the number of samples). The
+    // random number generator gets seeded once per pixel, and then
+    // carried over from one sample to the next, so each sample gets a
+    // different (random) position within the pixel, and different
+    // (jittered) step positions through the bricks
+    const int NUM_SAMPLES = 128;
+    TinyMT32 rng(pixelIdx);
+    float fragment = 0.f;
+    for (int sampleID=0;sampleID<NUM_SAMPLES;sampleID++) {
+      // random position within the pixel
+      const float sx = rng();
+      const float sy = rng();
+      const vec3f org
+        = camera.org_00
+        + ((pixelID.x+sx)/launchDims.x)*camera.org_du
+        + ((pixelID.y+sy)/launchDims.y)*camera.org_dv;
+
+      // -------------------------------------------------------
+      // step 1: find the closest surface hit (if any)
+      // -------------------------------------------------------
+      owl::Ray surfaceRay(org,camera.dir,0.f,INFINITY);
+      SurfacePRD surfacePRD;
+      owl::traceRay(globals.surfaceWorld,surfaceRay,surfacePRD);
+
+      // -------------------------------------------------------
+      // step 2: trace the same ray, but shortened to the closest
+      // surface hit (if any), through the bricks
+      // -------------------------------------------------------
+      surfaceRay.tmax = surfacePRD.t_hit;
+      BricksPRD bricksPRD;
+      bricksPRD.rng = rng;
+      owl::traceRay(globals.bricksWorld,surfaceRay,bricksPRD);
+      rng = bricksPRD.rng;
+
+      fragment += bricksPRD.integral;
+    }
+
+    globals.d_fragments[pixelIdx] = fragment / NUM_SAMPLES;
   }
 
 }
